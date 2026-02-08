@@ -1,9 +1,13 @@
 import torch
 from nemo.collections.tts.models import AudioCodecModel
-from transformers import AutoTokenizer, AutoModelForCausalLM
 import os
 import numpy as np
 from config_loader import config_loader
+
+# EXPLICITLY import LFM2 BEFORE any auto imports to ensure registration
+from transformers.models.lfm2 import Lfm2Config, Lfm2ForCausalLM
+
+from transformers import AutoTokenizer, AutoModelForCausalLM
 
 
 class NemoAudioPlayer:
@@ -159,12 +163,27 @@ class KaniModel:
 
         if base_model:
             print(f"Loading Base Model: {base_model}")
-            self.model = AutoModelForCausalLM.from_pretrained(
-                base_model,
-                torch_dtype=torch_dtype,
-                device_map=device_map,
-                trust_remote_code=True,
-            )
+            print(f"torch_dtype: {torch_dtype}")
+            print(f"device_map: {device_map}")
+            try:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    base_model,
+                    torch_dtype=torch_dtype,
+                    device_map=device_map,
+                    trust_remote_code=True,
+                )
+            except Exception as e:
+                print(f"Error loading model: {e}")
+                import traceback
+
+                traceback.print_exc()
+                # Try loading with dtype parameter instead
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    base_model,
+                    dtype=torch_dtype,
+                    device_map=device_map,
+                    trust_remote_code=True,
+                )
             print(f"Loading Adapter: {model_name}")
             self.model = PeftModel.from_pretrained(self.model, model_name)
 

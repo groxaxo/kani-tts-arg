@@ -1,13 +1,17 @@
 # KaniTTS Argentinian Spanish TTS
 
-A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI server with OpenAI-compatible endpoints.
+A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI server with OpenAI-compatible endpoints and VLLM acceleration.
 
 ## Features
 
 - 🇦🇷 **Argentinian Spanish** - Finetuned on native Argentinian speaker data
+- 🚀 **VLLM Accelerated** - Significantly faster inference with VLLM AsyncLLMEngine
 - 🎯 **Multiple Checkpoints** - Includes steps 7500, 11000, and 16480
 - 🔌 **OpenAI Compatible** - Drop-in replacement for OpenAI TTS API
-- ⚡ **Fast Inference** - GPU-accelerated generation
+- 📡 **Streaming Support** - Real-time audio generation with SSE and raw PCM modes
+- 🎵 **Audio Upsampling** - Optional 22kHz → 44kHz/48kHz enhancement
+- 📝 **Long-form Generation** - Automatic text chunking for texts >15 seconds
+- ⚡ **Fast Inference** - GPU-accelerated generation with optimized KV cache
 - 🐍 **Easy Setup** - Single conda environment setup
 
 ## Available Checkpoints
@@ -64,7 +68,7 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 ### 1. Setup Environment
 
 ```bash
-# Run the setup script
+# Run setup script (recommended)
 chmod +x setup.sh
 ./setup.sh
 
@@ -72,6 +76,38 @@ chmod +x setup.sh
 conda create -n kanitts-arg python=3.10 -y
 conda activate kanitts-arg
 pip install -r requirements.txt
+```
+
+### 2. Start Server (VLLM Mode)
+
+```bash
+# Activate environment
+conda activate kanitts-arg
+
+# Start server with VLLM acceleration (default)
+python server.py
+
+# Or use the run script (background with nohup)
+chmod +x run.sh
+./run.sh
+```
+
+### 3. Test API
+
+```bash
+# Health check
+curl http://localhost:8002/health
+
+# Generate speech (non-streaming)
+curl -X POST http://localhost:8002/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input": "Hola, ¿cómo estás? Soy un modelo de síntesis de voz argentino."}' \
+  --output test.wav
+
+# Generate speech (SSE streaming)
+curl -X POST http://localhost:8002/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input": "Generación continua de audio.", "stream_format": "sse"}'
 ```
 
 ### 2. Start the Server
@@ -120,11 +156,16 @@ Content-Type: application/json
 
 {
   "input": "Text to convert to speech",
-  "voice": "ar4766",          // Speaker ID (optional)
-  "response_format": "wav",   // wav or pcm
-  "temperature": 0.7,         // 0.1-1.5
-  "top_p": 0.9,              // 0.1-1.0
-  "repetition_penalty": 1.2   // 1.0-2.0
+  "voice": "ar4766",                    // Speaker ID (optional)
+  "response_format": "wav",             // wav or pcm
+  "stream_format": "sse",               // sse, audio, or null (non-streaming)
+  "temperature": 0.7,                   // 0.1-1.5
+  "top_p": 0.9,                        // 0.1-1.0
+  "repetition_penalty": 1.2,            // 1.0-2.0
+  "max_new_tokens": 1200,               // Max audio tokens
+  "enable_long_form": true,              // Auto-chunk for long texts
+  "max_chunk_duration": 12.0,          // Seconds per chunk (long-form)
+  "silence_duration": 0.2              // Silence between chunks (seconds)
 }
 ```
 
@@ -181,16 +222,25 @@ python server.py --port 8080 --host 0.0.0.0 --gpu 1
 
 ```
 kani-tts-arg/
-├── server.py           # FastAPI server
-├── inference.py        # Model loading and inference
-├── config_loader.py    # Configuration management
-├── requirements.txt    # Python dependencies
-├── setup.sh           # Environment setup script
-├── run.sh             # Quick start script
-├── config/            # Configuration files
+├── server.py               # FastAPI server with VLLM
+├── inference.py            # Legacy model loading (backward compatible)
+├── config_loader.py        # Configuration management
+├── requirements.txt        # Python dependencies (includes vllm)
+├── setup.sh               # Environment setup script
+├── run.sh                 # Quick start script
+├── config/                # Configuration files
 │   ├── model_config.yaml
 │   └── inference_config.yaml
-└── checkpoints/       # Model checkpoints
+├── audio/                 # Audio processing modules
+│   ├── player.py          # LLMAudioPlayer (codec decoding)
+│   ├── streaming.py       # StreamingAudioWriter (sliding window)
+│   └── upsampler.py       # FlashSRUpsampler (22kHz→44kHz)
+├── generation/            # VLLM-based generation
+│   ├── vllm_generator.py  # VLLMTTSGenerator (async streaming)
+│   └── chunking.py       # Text chunking utilities
+├── utils/                 # Utility functions
+│   └── text_processing.py # Text normalization
+└── checkpoints/           # Model checkpoints
     ├── checkpoint-7500/   # Default (21MB)
     ├── checkpoint-11000/  # Mid training (21MB)
     └── checkpoint-16480/  # Final (21MB)
@@ -200,10 +250,27 @@ kani-tts-arg/
 
 - **Base Model**: `nineninesix/kani-tts-400m-es` (400M parameters)
 - **Finetuning**: LoRA adapters trained on Argentinian Spanish speakers
-- **Checkpoint**: 7500 training steps
+- **Checkpoint**: 7500 training steps (default)
+- **Inference Engine**: VLLM AsyncLLMEngine with optimized KV cache
 - **Audio Codec**: NVIDIA NeMo Nano Codec (22kHz, 0.6kbps)
-- **Sample Rate**: 22050 Hz
+- **Sample Rate**: 22050 Hz (configurable to 44100/48000 Hz with upsampling)
 - **Speaker ID**: `ar4766` (Argentinian female)
+- **Streaming**: Sliding window decoder with lookback context
+
+### VLLM Configuration
+
+| Parameter | Default | Description |
+|-----------|----------|-------------|
+| `tensor_parallel_size` | 1 | Number of GPUs for tensor parallelism |
+| `gpu_memory_utilization` | 0.9 | Fraction of GPU memory to use |
+| `max_model_len` | 2048 | Maximum sequence length |
+| `dtype` | bfloat16 | Data type for inference |
+
+### Streaming Modes
+
+1. **Non-streaming** (`stream_format: null`): Complete audio file returned
+2. **SSE Streaming** (`stream_format: "sse"`): Server-Sent Events with base64 audio chunks
+3. **Raw Audio Streaming** (`stream_format: "audio"`): Raw PCM audio stream for real-time playback
 
 ## Python Usage
 
