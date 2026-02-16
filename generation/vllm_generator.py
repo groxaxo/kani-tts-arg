@@ -262,8 +262,8 @@ class VLLMTTSGenerator:
         text,
         voice,
         player,
-        max_chunk_duration=12.0,
-        silence_duration=0.2,
+        max_chunk_duration=20.0,
+        silence_duration=0.3,
         max_tokens=None,
     ):
         """Generate speech for long text by splitting into chunks with voice consistency
@@ -275,8 +275,8 @@ class VLLMTTSGenerator:
             text: Input text (can be any length)
             voice: Voice name for consistency (e.g., 'katie', 'alloy')
             player: LLMAudioPlayer instance for decoding audio
-            max_chunk_duration: Target duration per chunk in seconds (default 12s)
-            silence_duration: Duration of silence between chunks in seconds (default 0.2s)
+            max_chunk_duration: Target duration per chunk in seconds (default 20s)
+            silence_duration: Duration of silence between chunks in seconds (default 0.3s)
             max_tokens: Maximum tokens per generation
 
         Returns:
@@ -368,7 +368,7 @@ class VLLMTTSGenerator:
             "num_chunks": len(chunks),
         }
 
-    def _concatenate_with_silence(self, audio_segments, silence_duration=0.2):
+    def _concatenate_with_silence(self, audio_segments, silence_duration=0.3):
         """Concatenate audio segments with short silence between them
 
         Args:
@@ -385,8 +385,9 @@ class VLLMTTSGenerator:
         silence_samples = int(silence_duration * gen_cfg["SAMPLE_RATE"])
         silence = np.zeros(silence_samples, dtype=audio_segments[0].dtype)
 
-        result = audio_segments[0]
-        for next_segment in audio_segments[1:]:
-            result = np.concatenate([result, silence, next_segment])
+        result_segments = []
+        for segment in audio_segments:
+            result_segments.append(segment)
+            result_segments.append(silence.copy())
 
-        return result
+        return np.concatenate(result_segments)

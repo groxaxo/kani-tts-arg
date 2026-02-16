@@ -14,24 +14,24 @@ import io
 import argparse
 import torch
 import numpy as np
-import asyncio
 import json
 import base64
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from scipy.io.wavfile import write as wav_write
 
+from asr import get_insanely_fast_whisper_service
 from audio import LLMAudioPlayer, StreamingAudioWriter, FlashSRUpsampler
 from generation.vllm_generator import VLLMTTSGenerator
-from generation.chunking import estimate_duration, split_into_sentences
-from utils import normalize_text
+from generation.chunking import estimate_duration
+from utils import sanitize_text
 from config_loader import config_loader
 
 # Configuration
 BASE_MODEL = os.environ.get("KANI_BASE_MODEL", "nineninesix/kani-tts-400m-es")
-CHECKPOINT_PATH = os.environ.get("KANI_CHECKPOINT", "checkpoints/checkpoint-7500")
+CHECKPOINT_PATH = os.environ.get("KANI_CHECKPOINT", BASE_MODEL)
 DEFAULT_SPEAKER = os.environ.get("KANI_SPEAKER", "ar4766")
 
 # Get streaming config
@@ -43,10 +43,10 @@ UPSAMPLED_SAMPLE_RATE = 44100
 CHUNK_SIZE = 25
 LOOKBACK_FRAMES = 15
 LONG_FORM_THRESHOLD_SECONDS = 15.0
-LONG_FORM_CHUNK_DURATION = 12.0
-LONG_FORM_SILENCE_DURATION = 0.2
+LONG_FORM_CHUNK_DURATION = 20.0
+LONG_FORM_SILENCE_DURATION = 0.3
 
-ENABLE_UPSAMPLING = True
+ENABLE_UPSAMPLING = False
 
 app = FastAPI(
     title="KaniTTS Argentinian Spanish TTS API",
@@ -144,7 +144,7 @@ async def startup_event():
 
     print("🚀 Initializing VLLM TTS models...")
     generator = VLLMTTSGenerator(
-        tensor_parallel_size=1, gpu_memory_utilization=0.9, max_model_len=2048
+        tensor_parallel_size=1, gpu_memory_utilization=0.1, max_model_len=2048
     )
     await generator.initialize_engine()
 
@@ -176,6 +176,7 @@ async def root():
             "health": "/health",
             "models": "/v1/models",
             "speech": "POST /v1/audio/speech",
+            "transcriptions": "POST /v1/audio/transcriptions",
             "generate": "POST /generate",
         },
     }
@@ -184,6 +185,7 @@ async def root():
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
+    asr_service = get_insanely_fast_whisper_service()
     return {
         "status": "healthy",
         "checkpoint": CHECKPOINT_PATH,
@@ -195,6 +197,8 @@ async def health_check():
         else None,
         "engine": "VLLM",
         "upsampling_enabled": upsampler is not None,
+        "asr_lazy_loading": True,
+        "asr_loaded_pipelines": asr_service.loaded_pipeline_count(),
     }
 
 
@@ -214,431 +218,188 @@ async def list_models():
     }
 
 
+@app.post("/v1/audio/transcriptions")
+async def transcribe_audio(
+    file: UploadFile = File(...),
+    model_name: str = Form(
+        default=os.environ.get("IFW_MODEL_NAME", "distil-whisper/distil-large-v2")
+    ),
+    task: str = Form(default="transcribe"),
+    language: str = Form(default=""),
+    batch_size: int = Form(default=24),
+    timestamp: str = Form(default="chunk"),
+    flash: bool | None = Form(default=None),
+):
+    """OpenAI-compatible transcription endpoint using insanely-fast-whisper."""
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    asr_service = get_insanely_fast_whisper_service()
+    try:
+        result = await asr_service.transcribe(
+            file_bytes,
+            filename=file.filename or "audio.wav",
+            model_name=model_name,
+            task=task,
+            language=language.strip() or None,
+            batch_size=batch_size,
+            timestamp=timestamp,
+            flash=flash,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"ASR transcription failed: {e}")
+
+    return {
+        "text": result["text"],
+        "chunks": result["chunks"],
+        "model_name": result["model_name"],
+        "device": result["device"],
+        "flash": result["flash"],
+    }
+
+
 @app.post("/v1/audio/speech")
-async def generate_speech(request: SpeechRequest):
-    """OpenAI-compatible speech generation endpoint with streaming support"""
+async def generate_speech(request: SpeechRequest, client_request: Request):
+    """OpenAI-compatible speech generation endpoint with Supertonic-style flow"""
     if not generator or not player:
         raise HTTPException(status_code=503, detail="TTS not initialized")
 
     speaker = request.voice if request.voice else DEFAULT_SPEAKER
+    sanitized_text = sanitize_text(request.input)
+    prompt_text = f"{speaker}: {sanitized_text}"
 
-    normalized_text = normalize_text(request.input)
-    prompt_text = f"{speaker}: {normalized_text}"
-
-    # Streaming mode (SSE)
-    if request.stream_format == "sse":
-
-        async def sse_generator():
-            import queue as thread_queue
-
-            chunk_queue = thread_queue.Queue()
-
-            estimated_duration = estimate_duration(request.input)
-            use_long_form = (
-                request.enable_long_form
-                and estimated_duration > LONG_FORM_THRESHOLD_SECONDS
-            )
-
-            input_token_count = 0
-            output_token_count = 0
-
-            if use_long_form:
-                print(
-                    f"[Server] Using long-form SSE streaming (estimated {estimated_duration:.1f}s)"
-                )
-
-                async def generate_async_long_form():
-                    nonlocal input_token_count, output_token_count
-                    try:
-                        chunks = split_into_sentences(
-                            request.input,
-                            max_duration_seconds=request.max_chunk_duration
-                            or LONG_FORM_CHUNK_DURATION,
-                        )
-                        total_chunks = len(chunks)
-
-                        for i, text_chunk in enumerate(chunks):
-
-                            class ChunkList(list):
-                                def append(self, chunk):
-                                    super().append(chunk)
-                                    chunk_queue.put(("chunk", chunk))
-
-                            audio_writer = StreamingAudioWriter(
-                                player,
-                                output_file=None,
-                                chunk_size=CHUNK_SIZE,
-                                lookback_frames=LOOKBACK_FRAMES,
-                            )
-                            audio_writer.audio_chunks = ChunkList()
-                            audio_writer.start()
-
-                            chunk_prompt = f"{speaker}: {text_chunk}"
-                            result = await generator._generate_async(
-                                chunk_prompt,
-                                audio_writer,
-                                max_tokens=request.max_new_tokens,
-                            )
-                            audio_writer.finalize()
-
-                            input_token_count += len(
-                                generator.prepare_input(chunk_prompt)
-                            )
-                            output_token_count += len(result.get("all_token_ids", []))
-
-                            if i < total_chunks - 1:
-                                silence_samples = int(
-                                    (
-                                        request.silence_duration
-                                        or LONG_FORM_SILENCE_DURATION
-                                    )
-                                    * SAMPLE_RATE
-                                )
-                                silence = np.zeros(silence_samples, dtype=np.float32)
-                                chunk_queue.put(("chunk", silence))
-
-                        chunk_queue.put(
-                            (
-                                "done",
-                                {
-                                    "input": input_token_count,
-                                    "output": output_token_count,
-                                },
-                            )
-                        )
-                    except Exception as e:
-                        print(f"Generation error: {e}")
-                        import traceback
-
-                        traceback.print_exc()
-                        chunk_queue.put(("error", str(e)))
-
-                gen_task = asyncio.create_task(generate_async_long_form())
-            else:
-                print(
-                    f"[Server] Using standard SSE streaming (estimated {estimated_duration:.1f}s)"
-                )
-
-                class ChunkList(list):
-                    def append(self, chunk):
-                        super().append(chunk)
-                        chunk_queue.put(("chunk", chunk))
-
-                audio_writer = StreamingAudioWriter(
-                    player,
-                    output_file=None,
-                    chunk_size=CHUNK_SIZE,
-                    lookback_frames=LOOKBACK_FRAMES,
-                )
-                audio_writer.audio_chunks = ChunkList()
-
-                async def generate_async():
-                    nonlocal input_token_count, output_token_count
-                    try:
-                        audio_writer.start()
-                        result = await generator._generate_async(
-                            prompt_text, audio_writer, max_tokens=request.max_new_tokens
-                        )
-                        audio_writer.finalize()
-
-                        input_token_count = len(generator.prepare_input(prompt_text))
-                        output_token_count = len(result.get("all_token_ids", []))
-
-                        chunk_queue.put(
-                            (
-                                "done",
-                                {
-                                    "input": input_token_count,
-                                    "output": output_token_count,
-                                },
-                            )
-                        )
-                    except Exception as e:
-                        print(f"Generation error: {e}")
-                        import traceback
-
-                        traceback.print_exc()
-                        chunk_queue.put(("error", str(e)))
-
-                gen_task = asyncio.create_task(generate_async())
-
-            try:
-                while True:
-                    msg_type, data = await asyncio.get_event_loop().run_in_executor(
-                        None, lambda: chunk_queue.get(timeout=30)
-                    )
-
-                    if msg_type == "chunk":
-                        audio_chunk = data
-                        if upsampler and upsampler.enabled:
-                            audio_chunk = upsampler.upsample_chunks(
-                                audio_chunk, sample_rate=SAMPLE_RATE
-                            )
-
-                        pcm_data = (audio_chunk * 32767).astype(np.int16)
-                        audio_base64 = base64.b64encode(pcm_data.tobytes()).decode(
-                            "utf-8"
-                        )
-
-                        event_data = {
-                            "type": "speech.audio.delta",
-                            "audio": audio_base64,
-                        }
-                        yield f"data: {json.dumps(event_data)}\n\n"
-
-                    elif msg_type == "done":
-                        token_counts = data
-                        event_data = {
-                            "type": "speech.audio.done",
-                            "usage": {
-                                "input_tokens": token_counts["input"],
-                                "output_tokens": token_counts["output"],
-                                "total_tokens": token_counts["input"]
-                                + token_counts["output"],
-                            },
-                        }
-                        yield f"data: {json.dumps(event_data)}\n\n"
-                        break
-
-                    elif msg_type == "error":
-                        error_data = {"type": "error", "error": data}
-                        yield f"data: {json.dumps(error_data)}\n\n"
-                        break
-
-            finally:
-                await gen_task
-
-        return StreamingResponse(
-            sse_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+    async def synthesize_audio() -> tuple[np.ndarray, int]:
+        estimated_duration = estimate_duration(sanitized_text)
+        use_long_form = (
+            request.enable_long_form
+            and estimated_duration > LONG_FORM_THRESHOLD_SECONDS
         )
 
-    # Raw audio streaming mode
-    elif request.stream_format == "audio":
+        if use_long_form:
+            print(
+                f"[Server] Using long-form generation (estimated {estimated_duration:.1f}s)"
+            )
+            result = await generator.generate_long_form_async(
+                text=sanitized_text,
+                voice=speaker,
+                player=player,
+                max_chunk_duration=request.max_chunk_duration
+                or LONG_FORM_CHUNK_DURATION,
+                silence_duration=request.silence_duration or LONG_FORM_SILENCE_DURATION,
+                max_tokens=request.max_new_tokens,
+            )
+            full_audio = result["audio"]
+        else:
+            print(f"[Server] Using standard generation (estimated {estimated_duration:.1f}s)")
+            audio_writer = StreamingAudioWriter(
+                player,
+                output_file=None,
+                chunk_size=CHUNK_SIZE,
+                lookback_frames=LOOKBACK_FRAMES,
+            )
+            audio_writer.start()
+            await generator._generate_async(
+                prompt_text, audio_writer, max_tokens=request.max_new_tokens
+            )
+            audio_writer.finalize()
 
-        async def audio_stream_generator():
-            import queue as thread_queue
+            if not audio_writer.audio_chunks:
+                raise HTTPException(status_code=500, detail="No audio generated")
+            full_audio = np.concatenate(audio_writer.audio_chunks)
 
-            chunk_queue = thread_queue.Queue()
+        if upsampler and upsampler.enabled:
+            full_audio = upsampler.upsample(full_audio, sample_rate=SAMPLE_RATE)
+            output_sample_rate = UPSAMPLED_SAMPLE_RATE
+        else:
+            output_sample_rate = SAMPLE_RATE
 
-            estimated_duration = estimate_duration(request.input)
-            use_long_form = (
-                request.enable_long_form
-                and estimated_duration > LONG_FORM_THRESHOLD_SECONDS
+        return full_audio, output_sample_rate
+
+    def to_bytes(full_audio: np.ndarray, output_sample_rate: int) -> tuple[bytes, str]:
+        if request.response_format == "pcm":
+            pcm_data = (full_audio * 32767).astype(np.int16)
+            return pcm_data.tobytes(), "audio/pcm"
+
+        wav_buffer = io.BytesIO()
+        wav_write(wav_buffer, output_sample_rate, full_audio)
+        wav_buffer.seek(0)
+        return wav_buffer.read(), "audio/wav"
+
+    try:
+        full_audio, output_sample_rate = await synthesize_audio()
+        audio_bytes, media_type = to_bytes(full_audio, output_sample_rate)
+
+        if request.stream_format == "sse":
+            sse_bytes = (full_audio * 32767).astype(np.int16).tobytes()
+
+            async def sse_generator():
+                chunk_size = 8192
+                for i in range(0, len(sse_bytes), chunk_size):
+                    if await client_request.is_disconnected():
+                        break
+
+                    event_data = {
+                        "type": "speech.audio.delta",
+                        "audio": base64.b64encode(
+                            sse_bytes[i : i + chunk_size]
+                        ).decode("utf-8"),
+                    }
+                    yield f"data: {json.dumps(event_data)}\n\n"
+
+                yield f"data: {json.dumps({'type': 'speech.audio.done'})}\n\n"
+
+            return StreamingResponse(
+                sse_generator(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
 
-            if use_long_form:
-                print(
-                    f"[Server] Using long-form audio streaming (estimated {estimated_duration:.1f}s)"
-                )
+        if request.stream_format == "audio":
 
-                async def generate_async_long_form():
-                    try:
-                        chunks = split_into_sentences(
-                            request.input,
-                            max_duration_seconds=request.max_chunk_duration
-                            or LONG_FORM_CHUNK_DURATION,
-                        )
-                        total_chunks = len(chunks)
-
-                        for i, text_chunk in enumerate(chunks):
-
-                            class ChunkList(list):
-                                def append(self, chunk):
-                                    super().append(chunk)
-                                    chunk_queue.put(("chunk", chunk))
-
-                            audio_writer = StreamingAudioWriter(
-                                player,
-                                output_file=None,
-                                chunk_size=CHUNK_SIZE,
-                                lookback_frames=LOOKBACK_FRAMES,
-                            )
-                            audio_writer.audio_chunks = ChunkList()
-                            audio_writer.start()
-
-                            chunk_prompt = f"{speaker}: {text_chunk}"
-                            result = await generator._generate_async(
-                                chunk_prompt,
-                                audio_writer,
-                                max_tokens=request.max_new_tokens,
-                            )
-                            audio_writer.finalize()
-
-                            if i < total_chunks - 1:
-                                silence_samples = int(
-                                    (
-                                        request.silence_duration
-                                        or LONG_FORM_SILENCE_DURATION
-                                    )
-                                    * SAMPLE_RATE
-                                )
-                                silence = np.zeros(silence_samples, dtype=np.float32)
-                                chunk_queue.put(("chunk", silence))
-
-                        chunk_queue.put(("done", None))
-                    except Exception as e:
-                        print(f"Generation error: {e}")
-                        import traceback
-
-                        traceback.print_exc()
-                        chunk_queue.put(("error", str(e)))
-
-                gen_task = asyncio.create_task(generate_async_long_form())
-            else:
-                print(
-                    f"[Server] Using standard audio streaming (estimated {estimated_duration:.1f}s)"
-                )
-
-                class ChunkList(list):
-                    def append(self, chunk):
-                        super().append(chunk)
-                        chunk_queue.put(("chunk", chunk))
-
-                audio_writer = StreamingAudioWriter(
-                    player,
-                    output_file=None,
-                    chunk_size=CHUNK_SIZE,
-                    lookback_frames=LOOKBACK_FRAMES,
-                )
-                audio_writer.audio_chunks = ChunkList()
-
-                async def generate_async():
-                    try:
-                        audio_writer.start()
-                        result = await generator._generate_async(
-                            prompt_text, audio_writer, max_tokens=request.max_new_tokens
-                        )
-                        audio_writer.finalize()
-
-                        chunk_queue.put(("done", None))
-                    except Exception as e:
-                        print(f"Generation error: {e}")
-                        import traceback
-
-                        traceback.print_exc()
-                        chunk_queue.put(("error", str(e)))
-
-                gen_task = asyncio.create_task(generate_async())
-
-            try:
-                while True:
-                    msg_type, data = await asyncio.get_event_loop().run_in_executor(
-                        None, lambda: chunk_queue.get(timeout=30)
-                    )
-
-                    if msg_type == "chunk":
-                        audio_chunk = data
-                        if upsampler and upsampler.enabled:
-                            audio_chunk = upsampler.upsample_chunks(
-                                audio_chunk, sample_rate=SAMPLE_RATE
-                            )
-
-                        pcm_data = (audio_chunk * 32767).astype(np.int16)
-                        yield pcm_data.tobytes()
-
-                    elif msg_type == "done":
+            async def audio_stream_generator():
+                chunk_size = 8192
+                for i in range(0, len(audio_bytes), chunk_size):
+                    if await client_request.is_disconnected():
                         break
+                    yield audio_bytes[i : i + chunk_size]
 
-                    elif msg_type == "error":
-                        print(f"Error during streaming: {data}")
-                        break
+            return StreamingResponse(
+                audio_stream_generator(),
+                media_type=media_type,
+                headers={
+                    "X-Sample-Rate": str(output_sample_rate),
+                    "X-Channels": "1",
+                    "X-Bit-Depth": "16",
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
 
-            finally:
-                await gen_task
+        if request.response_format == "pcm":
+            return Response(
+                content=audio_bytes,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Sample-Rate": str(output_sample_rate),
+                    "X-Channels": "1",
+                    "X-Bit-Depth": "16",
+                },
+            )
+        return Response(content=audio_bytes, media_type=media_type)
 
-        return StreamingResponse(
-            audio_stream_generator(),
-            media_type="audio/pcm",
-            headers={
-                "X-Sample-Rate": str(
-                    UPSAMPLED_SAMPLE_RATE
-                    if (upsampler and upsampler.enabled)
-                    else SAMPLE_RATE
-                ),
-                "X-Channels": "1",
-                "X-Bit-Depth": "16",
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    # Non-streaming mode (complete audio file)
-    else:
-        try:
-            estimated_duration = estimate_duration(request.input)
-            use_long_form = request.enable_long_form and estimated_duration > 15.0
-
-            if use_long_form:
-                print(
-                    f"[Server] Using long-form generation (estimated {estimated_duration:.1f}s)"
-                )
-                result = await generator.generate_long_form_async(
-                    text=request.input,
-                    voice=speaker,
-                    player=player,
-                    max_chunk_duration=request.max_chunk_duration
-                    or LONG_FORM_CHUNK_DURATION,
-                    silence_duration=request.silence_duration
-                    or LONG_FORM_SILENCE_DURATION,
-                    max_tokens=request.max_new_tokens,
-                )
-                full_audio = result["audio"]
-            else:
-                print(
-                    f"[Server] Using standard generation (estimated {estimated_duration:.1f}s)"
-                )
-                audio_writer = StreamingAudioWriter(
-                    player,
-                    output_file=None,
-                    chunk_size=CHUNK_SIZE,
-                    lookback_frames=LOOKBACK_FRAMES,
-                )
-                audio_writer.start()
-
-                result = await generator._generate_async(
-                    prompt_text, audio_writer, max_tokens=request.max_new_tokens
-                )
-
-                audio_writer.finalize()
-
-                if not audio_writer.audio_chunks:
-                    raise HTTPException(status_code=500, detail="No audio generated")
-
-                full_audio = np.concatenate(audio_writer.audio_chunks)
-
-            if upsampler and upsampler.enabled:
-                full_audio = upsampler.upsample(full_audio, sample_rate=SAMPLE_RATE)
-                output_sample_rate = UPSAMPLED_SAMPLE_RATE
-            else:
-                output_sample_rate = SAMPLE_RATE
-
-            if request.response_format == "pcm":
-                pcm_data = (full_audio * 32767).astype(np.int16)
-                return Response(
-                    content=pcm_data.tobytes(),
-                    media_type="application/octet-stream",
-                    headers={
-                        "Content-Type": "application/octet-stream",
-                        "X-Sample-Rate": str(output_sample_rate),
-                        "X-Channels": "1",
-                        "X-Bit-Depth": "16",
-                    },
-                )
-            else:
-                wav_buffer = io.BytesIO()
-                wav_write(wav_buffer, output_sample_rate, full_audio)
-                wav_buffer.seek(0)
-                return Response(content=wav_buffer.read(), media_type="audio/wav")
-
-        except Exception as e:
-            print(e)
-            raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(e)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/generate")
@@ -648,8 +409,8 @@ async def simple_generate(request: GenerateRequest):
         raise HTTPException(status_code=503, detail="TTS not initialized")
 
     try:
-        normalized_text = normalize_text(request.text)
-        prompt_text = f"{request.speaker_id}: {normalized_text}"
+        sanitized_text = sanitize_text(request.text)
+        prompt_text = f"{request.speaker_id}: {sanitized_text}"
 
         audio_writer = StreamingAudioWriter(
             player,

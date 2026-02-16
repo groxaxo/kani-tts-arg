@@ -9,6 +9,7 @@ safetensors>=0.4.0
 
 # VLLM for faster inference
 vllm>=0.6.0
+insanely-fast-whisper>=0.0.15
 
 # Audio & Codec
 nemo-toolkit[tts]>=2.0.0
@@ -21,6 +22,7 @@ librosa>=0.10.0
 fastapi>=0.100.0
 uvicorn[standard]>=0.22.0
 pydantic>=2.0.0
+python-multipart>=0.0.9
 
 # Config
 omegaconf>=2.3.0
@@ -31,4 +33,3 @@ inflect>=7.0.0
 # Note: This package has been tested with the kanitts-arg conda environment
 # For best results, clone an existing working environment:
 #   conda create -n kanitts-arg --clone kanitts -y
-

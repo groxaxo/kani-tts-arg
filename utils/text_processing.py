@@ -426,6 +426,13 @@ def normalize_text(text: str) -> str:
     return text.strip()
 
 
+def sanitize_text(text: str) -> str:
+    """Supertonic-style lightweight text sanitization."""
+    if text is None:
+        return ""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def split_text_into_sentences(text: str, lang_code: str = "a") -> List[str]:
     """
     Split text into sentences.

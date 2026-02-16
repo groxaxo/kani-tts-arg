@@ -1,77 +1,46 @@
-"""Text chunking utilities for long-form speech generation"""
+"""Text chunking utilities for long-form speech generation."""
 
 import re
 from typing import List
 
+_SUPERTONIC_SENTENCE_SPLIT_PATTERN = (
+    r"(?<!Mr\.)(?<!Mrs\.)(?<!Ms\.)(?<!Dr\.)(?<!Prof\.)(?<!Sr\.)(?<!Jr\.)"
+    r"(?<!Ph\.D\.)(?<!etc\.)(?<!e\.g\.)(?<!i\.e\.)(?<!vs\.)(?<!Inc\.)"
+    r"(?<!Ltd\.)(?<!Co\.)(?<!Corp\.)(?<!St\.)(?<!Ave\.)(?<!Blvd\.)"
+    r"(?<!\b[A-Z]\.)(?<=[.!?])\s+"
+)
 
-def split_into_sentences(text: str, max_duration_seconds: float = 12.0) -> List[str]:
-    """Split text into sentences suitable for TTS generation
 
-    The chunking strategy ensures each chunk is within the model's training
-    distribution (5-15 seconds of speech) for optimal quality.
+def chunk_text(text: str, max_len: int = 300) -> List[str]:
+    """Supertonic-style chunking by paragraphs and sentence boundaries."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text.strip()) if p.strip()]
+    chunks: List[str] = []
 
-    Args:
-        text: Input text to split
-        max_duration_seconds: Maximum target duration per chunk (default 12s)
+    for paragraph in paragraphs:
+        if not paragraph:
+            continue
 
-    Returns:
-        List of text chunks, each representing ~max_duration_seconds of speech
+        sentences = re.split(_SUPERTONIC_SENTENCE_SPLIT_PATTERN, paragraph)
+        current_chunk = ""
 
-    Notes:
-        - Uses heuristic of ~15 characters per second of speech
-        - Splits on sentence boundaries (., !, ?)
-        - Keeps sentences together when possible
-        - Fallback to word-level splitting for very long sentences
-    """
-    max_chars = int(max_duration_seconds * 15)
+        for sentence in sentences:
+            if len(current_chunk) + len(sentence) + 1 <= max_len:
+                current_chunk += (" " if current_chunk else "") + sentence
+            else:
+                if current_chunk:
+                    chunks.append(current_chunk.strip())
+                current_chunk = sentence
 
-    sentence_pattern = r"([.!?]+[\s\n]+|[.!?]+$)"
-    parts = re.split(sentence_pattern, text)
+        if current_chunk:
+            chunks.append(current_chunk.strip())
 
-    sentences = []
-    for i in range(0, len(parts) - 1, 2):
-        sentence = parts[i]
-        if i + 1 < len(parts):
-            sentence += parts[i + 1]
-        sentences.append(sentence.strip())
+    return chunks if chunks else [text]
 
-    if len(parts) % 2 == 1 and parts[-1].strip():
-        sentences.append(parts[-1].strip())
 
-    sentences = [s for s in sentences if s]
-
-    chunks = []
-    current_chunk = ""
-
-    for sentence in sentences:
-        if len(sentence) > max_chars:
-            if current_chunk:
-                chunks.append(current_chunk.strip())
-                current_chunk = ""
-
-            words = sentence.split()
-            word_chunk = ""
-            for word in words:
-                if len(word_chunk) + len(word) + 1 <= max_chars:
-                    word_chunk += word + " "
-                else:
-                    chunks.append(word_chunk.strip())
-                    word_chunk = word + " "
-
-            if word_chunk.strip():
-                current_chunk = word_chunk.strip()
-
-        elif len(current_chunk) + len(sentence) + 1 <= max_chars:
-            current_chunk += " " + sentence if current_chunk else sentence
-        else:
-            if current_chunk:
-                chunks.append(current_chunk.strip())
-            current_chunk = sentence
-
-    if current_chunk:
-        chunks.append(current_chunk.strip())
-
-    return chunks
+def split_into_sentences(text: str, max_duration_seconds: float = 20.0) -> List[str]:
+    """Backward-compatible wrapper using Supertonic chunking rules."""
+    max_chars = max(1, int(max_duration_seconds * 15))
+    return chunk_text(text, max_len=max_chars)
 
 
 def estimate_duration(text: str, chars_per_second: float = 15.0) -> float:

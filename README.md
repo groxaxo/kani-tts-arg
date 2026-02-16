@@ -11,8 +11,21 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 - 📡 **Streaming Support** - Real-time audio generation with SSE and raw PCM modes
 - 🎵 **Audio Upsampling** - Optional 22kHz → 44kHz/48kHz enhancement
 - 📝 **Long-form Generation** - Automatic text chunking for texts >15 seconds
+- 🎙️ **ASR Transcriptions** - Insanely Fast Whisper endpoint with lazy model loading
 - ⚡ **Fast Inference** - GPU-accelerated generation with optimized KV cache
 - 🐍 **Easy Setup** - Single conda environment setup
+
+## Recent Changes (Supertonic parity + ASR)
+
+- **Supertonic-style sanitization path**: TTS requests now use lightweight text sanitization before prompt construction.
+- **Supertonic chunking parity**: long-form chunking now follows paragraph + sentence chunk logic aligned with Supertonic behavior.
+- **Supertonic streaming parity**: audio is generated once, then streamed to clients in fixed-size byte chunks.
+- **Long-form defaults updated**:
+  - `max_chunk_duration`: `20.0` seconds
+  - `silence_duration`: `0.3` seconds
+- **New ASR endpoint**: `POST /v1/audio/transcriptions` powered by `insanely-fast-whisper` with **lazy loading**:
+  - Whisper pipeline is **not loaded at startup**.
+  - It loads on first transcription request and then stays cached in memory for reuse.
 
 ## Available Checkpoints
 
@@ -76,6 +89,16 @@ chmod +x setup.sh
 conda create -n kanitts-arg python=3.10 -y
 conda activate kanitts-arg
 pip install -r requirements.txt
+```
+
+### 1.1 Install Insanely Fast Whisper CLI (optional direct CLI usage)
+
+```bash
+conda activate kanitts-arg
+pip install insanely-fast-whisper --ignore-requires-python
+
+# Quick CLI transcription
+insanely-fast-whisper --file-name /path/to/audio.wav
 ```
 
 ### 2. Start Server (VLLM Mode)
@@ -164,9 +187,32 @@ Content-Type: application/json
   "repetition_penalty": 1.2,            // 1.0-2.0
   "max_new_tokens": 1200,               // Max audio tokens
   "enable_long_form": true,              // Auto-chunk for long texts
-  "max_chunk_duration": 12.0,          // Seconds per chunk (long-form)
-  "silence_duration": 0.2              // Silence between chunks (seconds)
+  "max_chunk_duration": 20.0,          // Seconds per chunk (long-form)
+  "silence_duration": 0.3              // Silence between chunks (seconds)
 }
+```
+
+### Transcribe Audio (OpenAI compatible)
+```
+POST /v1/audio/transcriptions
+Content-Type: multipart/form-data
+
+file=<audio_file>
+model_name=distil-whisper/distil-large-v2   # optional
+task=transcribe                              # transcribe | translate
+language=es                                  # optional, blank = auto-detect
+batch_size=24                                # optional
+timestamp=chunk                              # chunk | word
+flash=true                                   # optional
+```
+
+Example:
+```bash
+curl -X POST http://localhost:8002/v1/audio/transcriptions \
+  -F "file=@/tmp/sample.wav" \
+  -F "model_name=distil-whisper/distil-large-v2" \
+  -F "task=transcribe" \
+  -F "timestamp=chunk"
 ```
 
 ### Simple Generate
@@ -190,6 +236,11 @@ Content-Type: application/json
 | `KANI_BASE_MODEL` | `nineninesix/kani-tts-400m-es` | Base model from HuggingFace |
 | `KANI_CHECKPOINT` | `checkpoints/checkpoint-7500` | LoRA checkpoint path |
 | `KANI_SPEAKER` | `ar4766` | Default speaker ID |
+| `IFW_MODEL_NAME` | `distil-whisper/distil-large-v2` | Default ASR model for `/v1/audio/transcriptions` |
+| `IFW_BATCH_SIZE` | `24` | ASR batch size |
+| `IFW_CHUNK_LENGTH_S` | `30` | ASR chunk length (seconds) |
+| `IFW_USE_FLASH` | `true` | Enable Flash Attention 2 for ASR pipeline |
+| `IFW_DEVICE_ID` | auto | ASR device override (`0`, `1`, `mps`, `cpu`, etc.) |
 
 ### Switching Checkpoints
 
@@ -228,6 +279,8 @@ kani-tts-arg/
 ├── requirements.txt        # Python dependencies (includes vllm)
 ├── setup.sh               # Environment setup script
 ├── run.sh                 # Quick start script
+├── asr/                   # Insanely Fast Whisper integration
+│   └── insanely_fast_whisper_service.py  # Lazy-loaded ASR service
 ├── config/                # Configuration files
 │   ├── model_config.yaml
 │   └── inference_config.yaml
@@ -304,6 +357,76 @@ First run downloads the base model from HuggingFace. Subsequent runs use cached 
 
 ### Out of memory
 Reduce `max_new_tokens` or use a GPU with more VRAM (minimum 4GB recommended).
+
+## Docker Deployment
+
+### Build with Docker
+
+```bash
+# Build the Docker image
+docker build -t kanitts-arg:latest .
+
+# Run with Docker Compose (recommended)
+docker-compose up -d
+
+# Or run manually
+docker run -d --gpus all \
+  -p 8002:8002 \
+  -e CUDA_VISIBLE_DEVICES=0 \
+  -v $(pwd)/checkpoints:/app/checkpoints:ro \
+  kanitts-arg:latest
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CUDA_VISIBLE_DEVICES` | `0` | GPU device to use |
+| `KANI_BASE_MODEL` | `nineninesix/kani-tts-400m-es` | Base model from HuggingFace |
+| `KANI_CHECKPOINT` | `checkpoints/checkpoint-7500` | LoRA checkpoint path |
+| `KANI_SPEAKER` | `ar4766` | Default speaker ID |
+
+## Performance Benchmarks
+
+### Real-Time Factor (RTF) Tests
+
+Tested on **NVIDIA GeForce RTX 3090 (25.3 GB VRAM)** with VLLM AsyncLLMEngine.
+
+RTF (Real-Time Factor) = Generation Time / Audio Duration
+- **RTF < 0.3**: Excellent for real-time streaming
+- **RTF < 0.5**: Real-time capable
+- **RTF < 1.0**: Near real-time
+
+#### Test Results (GPU 1)
+
+| Text Length | Audio Duration | Generation Time | RTF | Status |
+|-------------|-----------------|-----------------|------|--------|
+| Short (18 chars) | 3.25s | 0.77s | 0.236 | ✅ Very Fast |
+| Medium (96 chars) | 6.67s | 1.59s | 0.239 | ✅ Very Fast |
+| Long (188 chars) | 8.77s | 2.07s | 0.235 | ✅ Very Fast |
+
+**Summary**:
+- **Average RTF**: 0.237 (very fast)
+- **Model Load Time**: ~30s (including VLLM engine initialization)
+- **Codec Load Time**: ~8s
+- **Total Startup Time**: ~38s
+- **Speedup vs Standard Transformers**: ~3.5x faster (standard RTF: 0.8-1.2, VLLM RTF: 0.237)
+
+The model achieves **~4.2x real-time speed** (RTF = 0.237), enabling smooth streaming audio generation with VLLM acceleration.
+
+#### Test Texts
+
+- **Short**: "Hola, ¿cómo estás?"
+- **Medium**: "Hola, soy un modelo de síntesis de voz en español argentino. Este es un texto de duración media."
+- **Long**: "Este es un texto más largo que sirve para evaluar el rendimiento del modelo de texto a voz cuando se procesan textos de mayor duración. El sistema utiliza VLLM para acelerar la inferencia."
+
+### Performance Optimization Tips
+
+1. **Use VLLM**: 3-5x faster than standard transformers inference
+2. **Streaming Mode**: Enables real-time playback as audio generates
+3. **KV Cache Optimization**: Reduces memory usage and improves throughput
+4. **GPU Memory**: Target 90% utilization (configurable via `gpu_memory_utilization`)
+5. **Batch Processing**: VLLM supports concurrent requests with efficient batching
 
 ## License
 
