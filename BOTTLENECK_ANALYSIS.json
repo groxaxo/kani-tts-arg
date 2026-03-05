@@ -1,0 +1,165 @@
+{
+  "project": "kani-tts-arg",
+  "analysis_scope": {
+    "focus": [
+      "TTS request path",
+      "Streaming decoder path",
+      "Long-form chunking path",
+      "ASR transcription path",
+      "Text normalization path"
+    ],
+    "files_reviewed": [
+      "server.py",
+      "generation/vllm_generator.py",
+      "generation/chunking.py",
+      "audio/streaming.py",
+      "audio/player.py",
+      "audio/upsampler.py",
+      "asr/insanely_fast_whisper_service.py",
+      "utils/text_processing.py"
+    ]
+  },
+  "potential_improvements": [
+    {
+      "id": "BT-001",
+      "title": "Repeated generation config lookups inside hot generation methods",
+      "location": "generation/vllm_generator.py",
+      "current_bottleneck": "get_generation_config() is called repeatedly in prepare_input(), _generate_async(), and _concatenate_with_silence().",
+      "impact": "Repeated config reads and dict rebuilds add avoidable overhead on every request and chunk.",
+      "snippet": "def prepare_input(self, prompt):\n    gen_cfg = get_generation_config()\n    ...\n\nasync def _generate_async(...):\n    gen_cfg = get_generation_config()",
+      "full_improvement_logic": [
+        "Load generation config once during VLLMTTSGenerator initialization and store it as self.gen_cfg.",
+        "Replace repeated get_generation_config() calls with self.gen_cfg in hot methods.",
+        "If runtime config refresh is needed later, provide an explicit refresh method instead of per-request reloads."
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "BT-002",
+      "title": "Token list slicing and array recreation in streaming decode loop",
+      "location": "audio/streaming.py",
+      "current_bottleneck": "decoder_worker repeatedly slices self.all_tokens and recreates numpy arrays before every decode.",
+      "impact": "Creates frequent allocations and copies, increasing CPU usage and latency under continuous streaming.",
+      "snippet": "tokens_to_decode = self.all_tokens[start_token:]\ncodes = np.array(tokens_to_decode[: num_frames * self.player.num_codebooks]).reshape(-1, self.player.num_codebooks)",
+      "full_improvement_logic": [
+        "Keep audio tokens in a rolling buffer keyed by frame index to avoid repeated full-slice copies.",
+        "Reuse preallocated numpy arrays (or memoryviews) for decode batches whenever chunk sizes are stable.",
+        "Only materialize the exact incremental frame window required for decode + lookback."
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "BT-003",
+      "title": "Per-chunk tensor offset allocation during audio decode",
+      "location": "audio/player.py",
+      "current_bottleneck": "decode_audio_chunk() creates a new tensor of codebook offsets every call.",
+      "impact": "Repeated tensor allocations in hot decode path add GPU/CPU overhead and memory pressure.",
+      "snippet": "audio_codes = audio_codes - torch.tensor([self.codebook_size * i for i in range(num_codebooks)], device=self.device)",
+      "full_improvement_logic": [
+        "Precompute a device-resident offset tensor once in __init__ (e.g., self.codebook_offsets).",
+        "Reuse this tensor in decode_audio_chunk() and get_nano_codes().",
+        "Keep dtype aligned with incoming audio_codes to avoid implicit casts."
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "BT-004",
+      "title": "Double PCM conversion for SSE responses",
+      "location": "server.py",
+      "current_bottleneck": "Audio may be converted to int16 in to_bytes(), then converted again for SSE stream payload.",
+      "impact": "Unnecessary extra full-buffer pass increases CPU time for large responses.",
+      "snippet": "audio_bytes, media_type = to_bytes(full_audio, output_sample_rate)\n...\nsse_bytes = (full_audio * 32767).astype(np.int16).tobytes()",
+      "full_improvement_logic": [
+        "Create a single PCM int16 buffer from full_audio once.",
+        "Use this single buffer for both SSE and raw PCM response paths.",
+        "Keep WAV encoding isolated only to WAV response path."
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "BT-005",
+      "title": "Regex splitting compiled on every chunking call",
+      "location": "generation/chunking.py",
+      "current_bottleneck": "chunk_text() uses re.split() with complex patterns directly per invocation.",
+      "impact": "Repeated regex compilation overhead accumulates for long-form or high request volume.",
+      "snippet": "paragraphs = [p.strip() for p in re.split(r\"\\n\\s*\\n+\", text.strip()) if p.strip()]\nsentences = re.split(_SUPERTONIC_SENTENCE_SPLIT_PATTERN, paragraph)",
+      "full_improvement_logic": [
+        "Compile paragraph and sentence split regex patterns at module load time.",
+        "Reuse compiled pattern objects for all requests.",
+        "Preserve current split semantics to avoid behavior regressions."
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "BT-006",
+      "title": "Long normalization chain runs many regex passes per request",
+      "location": "utils/text_processing.py",
+      "current_bottleneck": "normalize_text() applies many sequential regex substitutions and symbol replacements.",
+      "impact": "Text-heavy workloads spend meaningful CPU time in normalization before generation starts.",
+      "snippet": "text = EMAIL_PATTERN.sub(handle_email, text)\ntext = URL_PATTERN.sub(handle_url, text)\n...\ntext = re.sub(r\"\\s{2,}\", \" \", text)",
+      "full_improvement_logic": [
+        "Fast-path return when text lacks URLs/emails/numbers needing normalization.",
+        "Group compatible substitutions to reduce total string passes.",
+        "Use translate() for single-character substitutions where possible."
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "BT-007",
+      "title": "Upsampler uses highest-quality resampling preset for all workloads",
+      "location": "audio/upsampler.py",
+      "current_bottleneck": "librosa.resample(..., res_type='kaiser_best') is CPU-expensive, especially per request.",
+      "impact": "Upsampling can dominate latency for long audios when enabled.",
+      "snippet": "upsampled = librosa.resample(audio, orig_sr=self.input_sr, target_sr=self.output_sr, res_type=\"kaiser_best\")",
+      "full_improvement_logic": [
+        "Offer configurable resampling quality (e.g., kaiser_fast for realtime mode).",
+        "Default to balanced preset in streaming APIs; keep kaiser_best for offline/high-quality mode.",
+        "Document quality/latency tradeoff with measured RTF impact."
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "BT-008",
+      "title": "ASR path incurs file I/O for every transcription",
+      "location": "asr/insanely_fast_whisper_service.py",
+      "current_bottleneck": "transcribe() always writes uploaded bytes to a temporary file before invoking pipeline.",
+      "impact": "Disk I/O and tempfile lifecycle add latency and contention under concurrent ASR load.",
+      "snippet": "with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:\n    tmp.write(audio_bytes)\n...\noutputs = await asyncio.to_thread(pipe, tmp_path, ...)",
+      "full_improvement_logic": [
+        "Prefer in-memory inputs accepted by the ASR pipeline when possible.",
+        "If file path is required, use a bounded temp directory strategy and reuse files per worker.",
+        "Keep current safe cleanup behavior to avoid temp file leaks."
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "BT-009",
+      "title": "Linear scan for special token boundaries in text extraction",
+      "location": "audio/player.py",
+      "current_bottleneck": "get_text() converts comparisons to Python lists and then calls index(True).",
+      "impact": "Adds avoidable Python-level overhead for each decode when transcript extraction is used.",
+      "snippet": "start_t_idx = (out_ids == self.start_of_text).tolist().index(True)\nend_t_idx = (out_ids == self.end_of_text).tolist().index(True)",
+      "full_improvement_logic": [
+        "Use tensor-native nonzero() operations to find token positions.",
+        "Avoid converting full tensors to Python lists.",
+        "Retain existing fallback behavior when tokens are absent."
+      ],
+      "priority": "low"
+    }
+  ],
+  "recommended_execution_order": [
+    "BT-001",
+    "BT-002",
+    "BT-003",
+    "BT-004",
+    "BT-005",
+    "BT-006",
+    "BT-007",
+    "BT-008",
+    "BT-009"
+  ],
+  "notes": [
+    "This document is a static code-path bottleneck analysis.",
+    "Priorities should be validated with production-like profiling (RTF, CPU/GPU utilization, request latency percentiles)."
+  ]
+}
