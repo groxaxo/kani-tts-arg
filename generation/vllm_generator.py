@@ -17,7 +17,7 @@ def get_generation_config():
     inference_cfg = config_loader.get_inference_config()
 
     return {
-        "MODEL_NAME": os.environ.get("KANI_CHECKPOINT", "checkpoints/checkpoint-16480"),
+        "MODEL_NAME": os.environ.get("KANI_CHECKPOINT", "checkpoints/checkpoint-2500"),
         "START_OF_HUMAN": model_cfg.special_tokens.start_of_human,
         "END_OF_TEXT": model_cfg.special_tokens.end_of_text,
         "END_OF_HUMAN": model_cfg.special_tokens.end_of_human,

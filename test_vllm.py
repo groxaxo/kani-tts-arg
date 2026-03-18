@@ -49,7 +49,12 @@ def test_imports():
 
     try:
         print("\n✓ Testing utils module...")
-        from utils import normalize_text, split_text_into_sentences
+        from utils import (
+            detect_text_language,
+            normalize_text,
+            pre_sanitize_tts_text,
+            split_text_into_sentences,
+        )
 
         print("  All utility functions imported successfully")
     except Exception as e:
@@ -68,7 +73,12 @@ def test_text_processing():
     print("Testing Text Processing")
     print("=" * 60)
 
-    from utils import normalize_text, split_text_into_sentences
+    from utils import (
+        detect_text_language,
+        normalize_text,
+        pre_sanitize_tts_text,
+        split_text_into_sentences,
+    )
 
     test_texts = [
         "Hola, ¿cómo estás?",
@@ -81,6 +91,17 @@ def test_text_processing():
         normalized = normalize_text(text)
         print(f"\n  Original: {text}")
         print(f"  Normalized: {normalized}")
+
+    spanish_text = "¿Dónde está la estación? Mañana llegará a las 10:35."
+    english_text = "Visit https://example.com/docs before the meeting at 10:35 AM."
+    prepared_es, lang_es = pre_sanitize_tts_text(spanish_text)
+    prepared_en, lang_en = pre_sanitize_tts_text(english_text)
+    print(f"\n  Detected language (ES): {detect_text_language(spanish_text)}")
+    print(f"  Prepared ES: {prepared_es}")
+    print(f"  Detected language (EN): {detect_text_language(english_text)}")
+    print(f"  Prepared EN: {prepared_en}")
+    assert lang_es == "es"
+    assert lang_en == "en"
 
     sentences = split_text_into_sentences("Hola mundo. ¿Cómo estás? Estoy bien.")
     print(f"\n  Sentences: {sentences}")

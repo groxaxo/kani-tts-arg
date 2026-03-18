@@ -180,6 +180,24 @@ NUMBER_PATTERN = re.compile(
     r"(-?)(\d+(?:\.\d+)?)((?: hundred| thousand| (?:[bm]|tr|quadr)illion|k|m|b)*)\b",
     re.IGNORECASE,
 )
+SPANISH_CHARACTER_PATTERN = re.compile(r"[áéíóúüñ¿¡ÁÉÍÓÚÜÑ]")
+
+SPANISH_SYMBOL_REPLACEMENTS = {
+    "~": " ",
+    "@": " arroba ",
+    "#": " número ",
+    "$": " dólar ",
+    "%": " por ciento ",
+    "^": " ",
+    "&": " y ",
+    "*": " ",
+    "_": " guion bajo ",
+    "|": " ",
+    "\\": " barra ",
+    "/": " barra ",
+    "=": " igual ",
+    "+": " más ",
+}
 
 
 def handle_units(u: re.Match[str]) -> str:
@@ -431,6 +449,122 @@ def sanitize_text(text: str) -> str:
     if text is None:
         return ""
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def detect_text_language(text: str) -> str:
+    """Detect Spanish vs English using the requested character heuristic."""
+    if text is None:
+        return "en"
+    return "es" if SPANISH_CHARACTER_PATTERN.search(text) else "en"
+
+
+def _normalize_quotes_and_whitespace(
+    text: str, *, keep_inverted_punctuation: bool
+) -> str:
+    text = text.replace(chr(8216), "'").replace(chr(8217), "'")
+    text = text.replace("«", chr(8220)).replace("»", chr(8221))
+    text = text.replace(chr(8220), '"').replace(chr(8221), '"')
+    if not keep_inverted_punctuation:
+        text = text.replace("¡", "").replace("¿", "")
+    for a, b in zip("、。！，：；？–", ",.!,:;?-"):
+        text = text.replace(a, b + " ")
+    text = re.sub(r"[^\S \n]", " ", text)
+    text = re.sub(r"  +", " ", text)
+    text = re.sub(r"(?<=\n) +(?=\n)", "", text)
+    text = text.replace("\n", " ").replace("\r", " ")
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def _handle_localized_email(m: re.Match[str], *, at_word: str, dot_word: str) -> str:
+    email = m.group(0)
+    parts = email.split("@")
+    if len(parts) != 2:
+        return email
+    user, domain = parts
+    domain = domain.replace(".", dot_word)
+    return f"{user}{at_word}{domain}"
+
+
+def _handle_localized_url(
+    u: re.Match[str],
+    *,
+    dot_word: str,
+    slash_word: str,
+    dash_word: str,
+    underscore_word: str,
+    question_word: str,
+    equals_word: str,
+    ampersand_word: str,
+    colon_word: str,
+) -> str:
+    if not u:
+        return ""
+
+    url = u.group(0).strip()
+    url = re.sub(
+        r"^https?://",
+        lambda a: "https " if "https" in a.group().lower() else "http ",
+        url,
+        flags=re.IGNORECASE,
+    )
+    url = re.sub(r"^www\.", "www ", url, flags=re.IGNORECASE)
+    url = re.sub(r":(\d+)(?=/|$)", lambda m: f"{colon_word}{m.group(1)}", url)
+
+    parts = url.split("/", 1)
+    domain = parts[0].replace(".", dot_word)
+    path = parts[1] if len(parts) > 1 else ""
+    url = f"{domain}{slash_word}{path}" if path else domain
+    url = (
+        url.replace("-", dash_word)
+        .replace("_", underscore_word)
+        .replace("?", question_word)
+        .replace("=", equals_word)
+        .replace("&", ampersand_word)
+        .replace(":", colon_word)
+        .replace("/", slash_word)
+    )
+    return re.sub(r"\s+", " ", url).strip()
+
+
+def _normalize_spanish_text(text: str) -> str:
+    text = sanitize_text(text)
+    text = EMAIL_PATTERN.sub(
+        lambda m: _handle_localized_email(
+            m, at_word=" arroba ", dot_word=" punto "
+        ),
+        text,
+    )
+    text = URL_PATTERN.sub(
+        lambda m: _handle_localized_url(
+            m,
+            dot_word=" punto ",
+            slash_word=" barra ",
+            dash_word=" guion ",
+            underscore_word=" guion bajo ",
+            question_word=" pregunta ",
+            equals_word=" igual ",
+            ampersand_word=" y ",
+            colon_word=" dos puntos ",
+        ),
+        text,
+    )
+    text = _normalize_quotes_and_whitespace(text, keep_inverted_punctuation=True)
+    for symbol, replacement in SPANISH_SYMBOL_REPLACEMENTS.items():
+        text = text.replace(symbol, replacement)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def pre_sanitize_tts_text(text: str) -> tuple[str, str]:
+    """Apply Kokoro-style pre-sanitization with lightweight language routing."""
+    cleaned = sanitize_text(text)
+    detected_language = detect_text_language(cleaned)
+
+    if detected_language == "es":
+        prepared = _normalize_spanish_text(cleaned)
+    else:
+        prepared = normalize_text(cleaned)
+
+    return sanitize_text(prepared), detected_language
 
 
 def split_text_into_sentences(text: str, lang_code: str = "a") -> List[str]:

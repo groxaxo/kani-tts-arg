@@ -5,24 +5,32 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 ## Features
 
 - 🇦🇷 **Argentinian Spanish** - Finetuned on native Argentinian speaker data
-- 🚀 **VLLM Accelerated** - Significantly faster inference with VLLM AsyncLLMEngine
-- 🎯 **Multiple Checkpoints** - Includes steps 7500, 11000, and 16480
-- 🔌 **OpenAI Compatible** - Drop-in replacement for OpenAI TTS API
+- 🚀 **VLLM Accelerated** - Fast inference with AsyncLLMEngine and LoRA loading
+- 🏆 **Benchmark-backed default checkpoint** - `checkpoint-2500` is the current Spanish WER winner
+- 🧼 **Kokoro-style pre-sanitization** - TTS requests are cleaned before prompt construction
+- 🔌 **OpenAI Compatible** - `/v1/audio/speech` and `/v1/audio/transcriptions`
+- 🔎 **/v1 discovery support** - `GET /v1` and `GET /v1/audio/voices`
 - 📡 **Streaming Support** - Real-time audio generation with SSE and raw PCM modes
 - 🎵 **Audio Upsampling** - Optional 22kHz → 44kHz/48kHz enhancement
-- 📝 **Long-form Generation** - Automatic text chunking for texts >15 seconds
-- 🎙️ **ASR Transcriptions** - Insanely Fast Whisper endpoint with lazy model loading
-- ⚡ **Fast Inference** - GPU-accelerated generation with optimized KV cache
+- 📝 **Smart long-form chunking** - Targets a safe chunk window around 30 words
+- 🎙️ **ASR Transcriptions** - Insanely Fast Whisper endpoint with lazy loading
+- ⚡ **3060-friendly startup** - GPU memory utilization auto-sizes from free VRAM
 - 🐍 **Easy Setup** - Single conda environment setup
 
-## Recent Changes (Supertonic parity + ASR)
+## Recent Changes (Kokoro-style sanitization + checkpoint benchmark)
 
-- **Supertonic-style sanitization path**: TTS requests now use lightweight text sanitization before prompt construction.
-- **Smart long-form chunking**: long-form chunking now prefers paragraph, sentence, and clause boundaries, while keeping chunks below the empirically observed drag threshold for `checkpoint-16480` (roughly low-30-word chunks, with a safety target around 30 words).
-- **Supertonic streaming parity**: audio is generated once, then streamed to clients in fixed-size byte chunks.
-- **Long-form defaults updated**:
-  - `max_chunk_duration`: `20.0` seconds
-  - `silence_duration`: `0.3` seconds
+- **Checkpoint benchmark winner**: `checkpoint-2500` is now the default and recommended checkpoint.
+- **Spanish WER ranking** (10 optimal-length Spanish phrases, `/v1/audio/speech`, Whisper `large-v3`, accent-insensitive WER):
+  - `checkpoint-2500`: mean `0.138`, max `0.367`
+  - `checkpoint-1500`: mean `0.162`, max `0.448`
+  - `checkpoint-16480`: mean `0.186`, max `0.400`
+  - `checkpoint-11500`: mean `0.291`, max `0.893`
+  - The remaining `29` checkpoints either failed startup or missed the WER thresholds.
+- **Kokoro-style TTS pre-sanitization**: TTS now routes requests through `pre_sanitize_tts_text()` before prompt construction.
+- **Requested language heuristic**: TTS auto-detects Spanish only when the text contains `áéíóúüñ¿¡`; otherwise it uses the English normalization path. The request `language` field is accepted but ignored for TTS.
+- **Response headers**: `/v1/audio/speech` now returns `X-Detected-Language`, and echoes any ignored hint in `X-Ignored-Language-Hint`.
+- **/v1 API discovery**: added `GET /v1` and `GET /v1/audio/voices`.
+- **Smart long-form chunking**: long-form chunking keeps chunks near a safe ~30-word target to stay below the observed dragging zone.
 - **New ASR endpoint**: `POST /v1/audio/transcriptions` powered by `insanely-fast-whisper` with **lazy loading**:
   - Whisper pipeline is **not loaded at startup**.
   - It loads on first transcription request and then stays cached in memory for reuse.
@@ -30,9 +38,10 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 ## Available Checkpoints
 
 **Recommended Checkpoints:**
-- **`checkpoint-7500`** - Balanced quality, good starting point
-- **`checkpoint-11500`** - Enhanced training, refined output  
-- **`checkpoint-16480`** - Final checkpoint, most trained (currently deployed)
+- **`checkpoint-2500`** - Best full-sweep Spanish WER (**default / recommended**)
+- **`checkpoint-1500`** - Runner-up by WER
+- **`checkpoint-16480`** - Strong late checkpoint, but not the best by WER
+- **`checkpoint-11500`** - Viable, but clearly behind the top three
 
 <details>
 <summary>All 33 Checkpoints (click to expand)</summary>
@@ -41,9 +50,9 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 |------------|----------------|-------|
 | `checkpoint-500` | 500 | Early training |
 | `checkpoint-1000` | 1000 | Early training |
-| `checkpoint-1500` | 1500 | Early training |
+| `checkpoint-1500` | 1500 | **Runner-up** |
 | `checkpoint-2000` | 2000 | Early training |
-| `checkpoint-2500` | 2500 | Early training |
+| `checkpoint-2500` | 2500 | **Best WER - Recommended** |
 | `checkpoint-3000` | 3000 | Early training |
 | `checkpoint-3500` | 3500 | Early training |
 | `checkpoint-4000` | 4000 | Mid training |
@@ -53,7 +62,7 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 | `checkpoint-6000` | 6000 | Mid training |
 | `checkpoint-6500` | 6500 | Mid training |
 | `checkpoint-7000` | 7000 | Mid training |
-| `checkpoint-7500` | 7500 | **Recommended** |
+| `checkpoint-7500` | 7500 | Startup failure in current benchmark |
 | `checkpoint-8000` | 8000 | Refined |
 | `checkpoint-8500` | 8500 | Refined |
 | `checkpoint-9000` | 9000 | Refined |
@@ -61,7 +70,7 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 | `checkpoint-10000` | 10000 | Refined |
 | `checkpoint-10500` | 10500 | Refined |
 | `checkpoint-11000` | 11000 | Enhanced |
-| `checkpoint-11500` | 11500 | **Recommended** |
+| `checkpoint-11500` | 11500 | Kept, but weaker |
 | `checkpoint-12000` | 12000 | Enhanced |
 | `checkpoint-12500` | 12500 | Enhanced |
 | `checkpoint-13000` | 13000 | More training |
@@ -71,10 +80,22 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 | `checkpoint-15000` | 15000 | Advanced |
 | `checkpoint-15500` | 15500 | Advanced |
 | `checkpoint-16000` | 16000 | Advanced |
-| `checkpoint-16480` | 16480 | **Final - Recommended** |
+| `checkpoint-16480` | 16480 | Strong late checkpoint |
 
 </details>
 
+## Checkpoint Benchmark (Whisper large-v3, Spanish)
+
+The default checkpoint is based on a full sweep of all `33` checkpoint directories using the live `POST /v1/audio/speech` path, `10` Spanish phrases near the empirically safe chunk length, and remote Whisper `large-v3` scoring (`language=es`). WER is accent-insensitive. Checkpoints were discarded early if the first `3` phrases averaged above `0.45`, and discarded at the end if the full `10`-phrase mean exceeded `0.35`.
+
+| Rank | Checkpoint | Mean WER | Max WER | Status |
+|------|------------|---------:|--------:|--------|
+| 1 | `checkpoint-2500` | `0.138` | `0.367` | **Winner / default** |
+| 2 | `checkpoint-1500` | `0.162` | `0.448` | Runner-up |
+| 3 | `checkpoint-16480` | `0.186` | `0.400` | Best late-stage checkpoint |
+| 4 | `checkpoint-11500` | `0.291` | `0.893` | Kept, but clearly weaker |
+
+The remaining `29` checkpoints either failed startup or never stayed under the WER thresholds.
 
 ## Quick Start
 
@@ -107,13 +128,19 @@ insanely-fast-whisper --file-name /path/to/audio.wav
 # Activate environment
 conda activate kanitts-arg
 
-# Start server with VLLM acceleration (default)
+# Start server with VLLM acceleration and the default benchmark winner
 python server.py
+
+# Example deploy on an RTX 3060 at port 8020
+export KANI_CHECKPOINT=checkpoints/checkpoint-2500
+python server.py --port 8020 --gpu 2
 
 # Or use the run script (background with nohup)
 chmod +x run.sh
 ./run.sh
 ```
+
+`server.py` now auto-sizes `gpu_memory_utilization` from free VRAM, which makes 12 GB cards such as the RTX 3060 much more forgiving.
 
 ### 3. Test API
 
@@ -140,9 +167,19 @@ curl -X POST http://localhost:8002/v1/audio/speech \
 GET /health
 ```
 
+### API Discovery
+```
+GET /v1
+```
+
 ### List Models (OpenAI compatible)
 ```
 GET /v1/models
+```
+
+### List Voices
+```
+GET /v1/audio/voices
 ```
 
 ### Generate Speech (OpenAI compatible)
@@ -153,17 +190,24 @@ Content-Type: application/json
 {
   "input": "Text to convert to speech",
   "voice": "ar4766",                    // Speaker ID (optional)
+  "language": "es",                     // Accepted but ignored for TTS
   "response_format": "wav",             // wav or pcm
   "stream_format": "sse",               // sse, audio, or null (non-streaming)
-  "temperature": 0.7,                   // 0.1-1.5
-  "top_p": 0.9,                        // 0.1-1.0
-  "repetition_penalty": 1.2,            // 1.0-2.0
-  "max_new_tokens": 1200,               // Max audio tokens
+  "temperature": 0.7,                    // 0.1-1.5
+  "top_p": 0.9,                          // 0.1-1.0
+  "repetition_penalty": 1.2,             // 1.0-2.0
+  "max_new_tokens": 1200,                // Max audio tokens
   "enable_long_form": true,              // Auto-chunk for long texts
-  "max_chunk_duration": 20.0,          // Seconds per chunk (long-form)
-  "silence_duration": 0.3              // Silence between chunks (seconds)
+  "max_chunk_duration": 20.0,            // Seconds per chunk (long-form)
+  "silence_duration": 0.3                // Silence between chunks (seconds)
 }
 ```
+
+Notes:
+- TTS always auto-detects the sanitization path from the input text and ignores the provided `language` field.
+- Spanish is detected only when the text contains `áéíóúüñ¿¡`; otherwise the English normalization path is used.
+- Plain ASCII Spanish therefore follows the English-style normalization path by design, because the detection heuristic is intentionally simple.
+- Responses include `X-Detected-Language`, and include `X-Ignored-Language-Hint` when a hint was supplied.
 
 ### Transcribe Audio (OpenAI compatible)
 ```
@@ -196,6 +240,7 @@ Content-Type: application/json
 {
   "text": "Text to convert",
   "speaker_id": "ar4766",
+  "language": "es",          // Accepted but ignored for TTS
   "temperature": 0.7
 }
 ```
@@ -207,7 +252,7 @@ Content-Type: application/json
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `KANI_BASE_MODEL` | `nineninesix/kani-tts-400m-es` | Base model from HuggingFace |
-| `KANI_CHECKPOINT` | `checkpoints/checkpoint-16480` | LoRA checkpoint path |
+| `KANI_CHECKPOINT` | `checkpoints/checkpoint-2500` | LoRA checkpoint path |
 | `KANI_SPEAKER` | `ar4766` | Default speaker ID |
 | `IFW_MODEL_NAME` | `distil-whisper/distil-large-v2` | Default ASR model for `/v1/audio/transcriptions` |
 | `IFW_BATCH_SIZE` | `24` | ASR batch size |
@@ -218,14 +263,14 @@ Content-Type: application/json
 ### Switching Checkpoints
 
 ```bash
-# Use checkpoint 7500 (default)
+# Use checkpoint 2500 (default / benchmark winner)
 python server.py
 
-# Use checkpoint 11000
-export KANI_CHECKPOINT=checkpoints/checkpoint-11000
+# Use checkpoint 1500 (runner-up)
+export KANI_CHECKPOINT=checkpoints/checkpoint-1500
 python server.py
 
-# Use checkpoint 16480 (final)
+# Use checkpoint 16480 (best late checkpoint)
 export KANI_CHECKPOINT=checkpoints/checkpoint-16480
 python server.py
 ```
@@ -267,16 +312,16 @@ kani-tts-arg/
 ├── utils/                 # Utility functions
 │   └── text_processing.py # Text normalization
 └── checkpoints/           # Model checkpoints
-    ├── checkpoint-7500/   # Default (21MB)
-    ├── checkpoint-11000/  # Mid training (21MB)
-    └── checkpoint-16480/  # Final (21MB)
+    ├── checkpoint-2500/   # Default / benchmark winner (21MB)
+    ├── checkpoint-1500/   # Runner-up (21MB)
+    └── checkpoint-16480/  # Best late checkpoint (21MB)
 ```
 
 ## Technical Details
 
 - **Base Model**: `nineninesix/kani-tts-400m-es` (400M parameters)
 - **Finetuning**: LoRA adapters trained on Argentinian Spanish speakers
-- **Checkpoint**: 7500 training steps (default)
+- **Checkpoint**: 2500 training steps (default / benchmark winner)
 - **Inference Engine**: VLLM AsyncLLMEngine with optimized KV cache
 - **Audio Codec**: NVIDIA NeMo Nano Codec (22kHz, 0.6kbps)
 - **Sample Rate**: 22050 Hz (configurable to 44100/48000 Hz with upsampling)
@@ -356,7 +401,7 @@ docker run -d --gpus all \
 |----------|---------|-------------|
 | `CUDA_VISIBLE_DEVICES` | `0` | GPU device to use |
 | `KANI_BASE_MODEL` | `nineninesix/kani-tts-400m-es` | Base model from HuggingFace |
-| `KANI_CHECKPOINT` | `checkpoints/checkpoint-7500` | LoRA checkpoint path |
+| `KANI_CHECKPOINT` | `checkpoints/checkpoint-2500` | LoRA checkpoint path |
 | `KANI_SPEAKER` | `ar4766` | Default speaker ID |
 
 ## Performance Benchmarks

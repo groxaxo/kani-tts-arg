@@ -53,7 +53,7 @@ pip install -r requirements.txt
 
 Environment variables:
 - `KANI_BASE_MODEL`: Base model (default: `nineninesix/kani-tts-400m-es`)
-- `KANI_CHECKPOINT`: Finetuned checkpoint (default: `checkpoints/checkpoint-7500`)
+- `KANI_CHECKPOINT`: Finetuned checkpoint (default: `checkpoints/checkpoint-2500`)
 - `KANI_SPEAKER`: Default speaker ID (default: `ar4766`)
 
 ## Usage

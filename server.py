@@ -27,7 +27,7 @@ from asr import get_insanely_fast_whisper_service
 from audio import LLMAudioPlayer, StreamingAudioWriter, FlashSRUpsampler
 from generation.vllm_generator import VLLMTTSGenerator, get_generation_config
 from generation.chunking import estimate_duration
-from utils import sanitize_text
+from utils import pre_sanitize_tts_text
 from config_loader import config_loader
 
 # Configuration
@@ -36,12 +36,12 @@ CHECKPOINT_PATH = get_generation_config()["MODEL_NAME"]
 DEFAULT_SPEAKER = os.environ.get("KANI_SPEAKER", "ar4766")
 
 VOICE_MAPPING = {
-    "alloy": "ar4766",
-    "echo": "ar4766",
-    "fable": "ar4766",
-    "onyx": "ar4766",
-    "nova": "ar4766",
-    "shimmer": "ar4766",
+    "alloy": DEFAULT_SPEAKER,
+    "echo": DEFAULT_SPEAKER,
+    "fable": DEFAULT_SPEAKER,
+    "onyx": DEFAULT_SPEAKER,
+    "nova": DEFAULT_SPEAKER,
+    "shimmer": DEFAULT_SPEAKER,
 }
 
 
@@ -91,6 +91,10 @@ class SpeechRequest(BaseModel):
     voice: str = Field(
         default="ar4766", description="Speaker ID (ar4766 for Argentinian)"
     )
+    language: str | None = Field(
+        default=None,
+        description="Ignored for TTS. Language is auto-detected from the text.",
+    )
     response_format: str = Field(default="wav", description="Audio format: wav or pcm")
     stream_format: str = Field(
         default=None, description="Streaming format: 'sse' or 'audio' or None"
@@ -139,6 +143,10 @@ class GenerateRequest(BaseModel):
 
     text: str = Field(..., description="Text to convert to speech")
     speaker_id: str = Field(default="ar4766", description="Speaker ID")
+    language: str | None = Field(
+        default=None,
+        description="Ignored for TTS. Language is auto-detected from the text.",
+    )
     temperature: float = Field(default=inference_cfg.generation.temperature)
     top_p: float = Field(default=inference_cfg.generation.top_p)
     repetition_penalty: float = Field(
@@ -196,10 +204,15 @@ async def startup_event():
         lookback_frames=LOOKBACK_FRAMES,
     )
     warmup_writer.start()
-    await generator._generate_async(
+    warmup_result = await generator._generate_async(
         f"{DEFAULT_SPEAKER}: Hola.", warmup_writer, max_tokens=160
     )
     warmup_audio = warmup_writer.finalize()
+    if warmup_audio is None or len(warmup_audio) == 0:
+        print("  Warmup streaming decode produced no chunks; using fallback decode")
+        warmup_audio = generator.decode_full_sequence_audio(
+            player, warmup_result["all_token_ids"]
+        )
     if warmup_audio is None or len(warmup_audio) == 0:
         raise RuntimeError(
             "TTS warmup failed: no audio was generated during startup warmup."
@@ -220,21 +233,34 @@ async def startup_event():
     print("=" * 60)
 
 
-@app.get("/")
-async def root():
-    """Root endpoint with API info"""
+def get_api_info():
+    """Return API metadata for root and /v1 discovery endpoints."""
     return {
         "name": "KaniTTS Argentinian Spanish TTS API",
         "version": "2.0.0",
         "engine": "VLLM",
         "endpoints": {
             "health": "/health",
+            "v1": "/v1",
             "models": "/v1/models",
+            "voices": "/v1/audio/voices",
             "speech": "POST /v1/audio/speech",
             "transcriptions": "POST /v1/audio/transcriptions",
             "generate": "POST /generate",
         },
     }
+
+
+@app.get("/")
+async def root():
+    """Root endpoint with API info."""
+    return get_api_info()
+
+
+@app.get("/v1")
+async def v1_root():
+    """OpenAI-style discovery endpoint rooted at /v1."""
+    return get_api_info()
 
 
 @app.get("/health")
@@ -270,6 +296,23 @@ async def list_models():
                 "object": "model",
                 "created": 1736380800,
                 "owned_by": "kani-tts-argentinian",
+            }
+        ],
+    }
+
+
+@app.get("/v1/audio/voices")
+async def list_voices():
+    """List available voice identifiers under the /v1 namespace."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": DEFAULT_SPEAKER,
+                "object": "voice",
+                "language": "es-AR",
+                "aliases": sorted(VOICE_MAPPING.keys()),
+                "description": "Default Argentinian Spanish voice",
             }
         ],
     }
@@ -321,13 +364,16 @@ async def transcribe_audio(
 
 @app.post("/v1/audio/speech")
 async def generate_speech(request: SpeechRequest, client_request: Request):
-    """OpenAI-compatible speech generation endpoint with Supertonic-style flow"""
+    """OpenAI-compatible speech generation endpoint with Kokoro-style flow."""
     if not generator or not player:
         raise HTTPException(status_code=503, detail="TTS not initialized")
 
     speaker = map_voice(request.voice if request.voice else DEFAULT_SPEAKER)
-    sanitized_text = sanitize_text(request.input)
+    sanitized_text, detected_language = pre_sanitize_tts_text(request.input)
     prompt_text = f"{speaker}: {sanitized_text}"
+    response_headers = {"X-Detected-Language": detected_language}
+    if request.language and request.language.strip():
+        response_headers["X-Ignored-Language-Hint"] = request.language.strip()
 
     async def synthesize_audio() -> tuple[np.ndarray, int]:
         estimated_duration = estimate_duration(sanitized_text)
@@ -424,6 +470,7 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
                     "X-Accel-Buffering": "no",
+                    **response_headers,
                 },
             )
 
@@ -445,6 +492,7 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
                     "X-Bit-Depth": "16",
                     "Cache-Control": "no-cache",
                     "X-Accel-Buffering": "no",
+                    **response_headers,
                 },
             )
 
@@ -457,9 +505,12 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
                     "X-Sample-Rate": str(output_sample_rate),
                     "X-Channels": "1",
                     "X-Bit-Depth": "16",
+                    **response_headers,
                 },
             )
-        return Response(content=audio_bytes, media_type=media_type)
+        return Response(
+            content=audio_bytes, media_type=media_type, headers=response_headers
+        )
 
     except HTTPException:
         raise
@@ -475,7 +526,7 @@ async def simple_generate(request: GenerateRequest):
         raise HTTPException(status_code=503, detail="TTS not initialized")
 
     try:
-        sanitized_text = sanitize_text(request.text)
+        sanitized_text, _ = pre_sanitize_tts_text(request.text)
         prompt_text = f"{request.speaker_id}: {sanitized_text}"
 
         audio_writer = StreamingAudioWriter(
@@ -491,6 +542,10 @@ async def simple_generate(request: GenerateRequest):
         )
 
         audio = audio_writer.finalize()
+        if audio is None or len(audio) == 0:
+            audio = generator.decode_full_sequence_audio(player, result["all_token_ids"])
+        if audio is None or len(audio) == 0:
+            raise HTTPException(status_code=500, detail="No audio generated")
 
         if upsampler and upsampler.enabled:
             audio = upsampler.upsample(audio, sample_rate=SAMPLE_RATE)
