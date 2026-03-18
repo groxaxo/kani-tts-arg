@@ -45,8 +45,12 @@ class LLMAudioPlayer:
             raise ValueError("Special speech tokens not exist!")
 
     def get_nano_codes(self, out_ids):
-        start_a_idx = (out_ids == self.start_of_speech).nonzero(as_tuple=True)[0].item()
-        end_a_idx = (out_ids == self.end_of_speech).nonzero(as_tuple=True)[0].item()
+        sos_indices = (out_ids == self.start_of_speech).nonzero(as_tuple=True)[0]
+        eos_indices = (out_ids == self.end_of_speech).nonzero(as_tuple=True)[0]
+        if len(sos_indices) == 0 or len(eos_indices) == 0:
+            raise ValueError("Special speech tokens not exist!")
+        start_a_idx = sos_indices[0].item()
+        end_a_idx = eos_indices[-1].item()
         if start_a_idx >= end_a_idx:
             raise ValueError("Invalid audio codes sequence!")
 

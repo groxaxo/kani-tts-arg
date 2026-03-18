@@ -12,6 +12,7 @@ Usage:
 import os
 import io
 import argparse
+import traceback
 import torch
 import numpy as np
 import json
@@ -24,15 +25,29 @@ from scipy.io.wavfile import write as wav_write
 
 from asr import get_insanely_fast_whisper_service
 from audio import LLMAudioPlayer, StreamingAudioWriter, FlashSRUpsampler
-from generation.vllm_generator import VLLMTTSGenerator
+from generation.vllm_generator import VLLMTTSGenerator, get_generation_config
 from generation.chunking import estimate_duration
 from utils import sanitize_text
 from config_loader import config_loader
 
 # Configuration
 BASE_MODEL = os.environ.get("KANI_BASE_MODEL", "nineninesix/kani-tts-400m-es")
-CHECKPOINT_PATH = os.environ.get("KANI_CHECKPOINT", BASE_MODEL)
+CHECKPOINT_PATH = get_generation_config()["MODEL_NAME"]
 DEFAULT_SPEAKER = os.environ.get("KANI_SPEAKER", "ar4766")
+
+VOICE_MAPPING = {
+    "alloy": "ar4766",
+    "echo": "ar4766",
+    "fable": "ar4766",
+    "onyx": "ar4766",
+    "nova": "ar4766",
+    "shimmer": "ar4766",
+}
+
+
+def map_voice(voice: str) -> str:
+    return VOICE_MAPPING.get(voice, voice)
+
 
 # Get streaming config
 model_cfg = config_loader.get_model_config()
@@ -143,12 +158,52 @@ async def startup_event():
     print("-" * 60)
 
     print("🚀 Initializing VLLM TTS models...")
+    if torch.cuda.is_available():
+        free_bytes, total_bytes = torch.cuda.mem_get_info()
+        gpu_name = torch.cuda.get_device_name(0)
+        headroom_bytes = 3 * 1024**3
+        usable_bytes = max(0, free_bytes - headroom_bytes)
+        gpu_memory_utilization = round(min(0.85, usable_bytes / total_bytes), 2)
+        free_gb = free_bytes / 1024**3
+        total_gb = total_bytes / 1024**3
+        print(
+            f"  GPU memory on {gpu_name}: {free_gb:.1f}/{total_gb:.1f} GB free -> utilization={gpu_memory_utilization}"
+        )
+        if gpu_memory_utilization < 0.10:
+            raise RuntimeError(
+                f"Not enough free VRAM on {gpu_name}: {free_gb:.1f}/{total_gb:.1f} GB free. "
+                "Free GPU memory or choose another GPU before starting the server."
+            )
+    else:
+        gpu_memory_utilization = 0.5
+
     generator = VLLMTTSGenerator(
-        tensor_parallel_size=1, gpu_memory_utilization=0.1, max_model_len=2048
+        tensor_parallel_size=1,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_model_len=2048,
     )
     await generator.initialize_engine()
+    print(f"  Resolved base model: {generator.base_model_name}")
+    print(f"  Resolved checkpoint: {generator.model_name}")
 
     player = LLMAudioPlayer(generator.tokenizer)
+
+    print("🔥 Warming up TTS request path...")
+    warmup_writer = StreamingAudioWriter(
+        player,
+        output_file=None,
+        chunk_size=CHUNK_SIZE,
+        lookback_frames=LOOKBACK_FRAMES,
+    )
+    warmup_writer.start()
+    await generator._generate_async(
+        f"{DEFAULT_SPEAKER}: Hola.", warmup_writer, max_tokens=160
+    )
+    warmup_audio = warmup_writer.finalize()
+    if warmup_audio is None or len(warmup_audio) == 0:
+        raise RuntimeError(
+            "TTS warmup failed: no audio was generated during startup warmup."
+        )
 
     if ENABLE_UPSAMPLING:
         print(
@@ -188,13 +243,15 @@ async def health_check():
     asr_service = get_insanely_fast_whisper_service()
     return {
         "status": "healthy",
-        "checkpoint": CHECKPOINT_PATH,
-        "base_model": BASE_MODEL,
+        "checkpoint": generator.model_name if generator else CHECKPOINT_PATH,
+        "base_model": generator.base_model_name if generator else BASE_MODEL,
+        "lora_adapter": generator.lora_adapter_path if generator else None,
         "default_speaker": DEFAULT_SPEAKER,
         "gpu_available": torch.cuda.is_available(),
         "gpu_name": torch.cuda.get_device_name(0)
         if torch.cuda.is_available()
         else None,
+        "gpu_memory_utilization": getattr(generator, "gpu_memory_utilization", None),
         "engine": "VLLM",
         "upsampling_enabled": upsampler is not None,
         "asr_lazy_loading": True,
@@ -250,6 +307,7 @@ async def transcribe_audio(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"ASR transcription failed: {e}")
 
     return {
@@ -267,7 +325,7 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
     if not generator or not player:
         raise HTTPException(status_code=503, detail="TTS not initialized")
 
-    speaker = request.voice if request.voice else DEFAULT_SPEAKER
+    speaker = map_voice(request.voice if request.voice else DEFAULT_SPEAKER)
     sanitized_text = sanitize_text(request.input)
     prompt_text = f"{speaker}: {sanitized_text}"
 
@@ -293,7 +351,9 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
             )
             full_audio = result["audio"]
         else:
-            print(f"[Server] Using standard generation (estimated {estimated_duration:.1f}s)")
+            print(
+                f"[Server] Using standard generation (estimated {estimated_duration:.1f}s)"
+            )
             audio_writer = StreamingAudioWriter(
                 player,
                 output_file=None,
@@ -301,14 +361,20 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
                 lookback_frames=LOOKBACK_FRAMES,
             )
             audio_writer.start()
-            await generator._generate_async(
+            result = await generator._generate_async(
                 prompt_text, audio_writer, max_tokens=request.max_new_tokens
             )
-            audio_writer.finalize()
+            full_audio = audio_writer.finalize()
+            if full_audio is None or len(full_audio) == 0:
+                print(
+                    "[Server] Streaming decode produced no chunks; using fallback decode"
+                )
+                full_audio = generator.decode_full_sequence_audio(
+                    player, result["all_token_ids"]
+                )
 
-            if not audio_writer.audio_chunks:
+            if full_audio is None or len(full_audio) == 0:
                 raise HTTPException(status_code=500, detail="No audio generated")
-            full_audio = np.concatenate(audio_writer.audio_chunks)
 
         if upsampler and upsampler.enabled:
             full_audio = upsampler.upsample(full_audio, sample_rate=SAMPLE_RATE)
@@ -343,9 +409,9 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
 
                     event_data = {
                         "type": "speech.audio.delta",
-                        "audio": base64.b64encode(
-                            sse_bytes[i : i + chunk_size]
-                        ).decode("utf-8"),
+                        "audio": base64.b64encode(sse_bytes[i : i + chunk_size]).decode(
+                            "utf-8"
+                        ),
                     }
                     yield f"data: {json.dumps(event_data)}\n\n"
 
@@ -398,7 +464,7 @@ async def generate_speech(request: SpeechRequest, client_request: Request):
     except HTTPException:
         raise
     except Exception as e:
-        print(e)
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -438,6 +504,7 @@ async def simple_generate(request: GenerateRequest):
         return Response(content=wav_buffer.read(), media_type="audio/wav")
 
     except Exception as e:
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -450,6 +517,7 @@ def main():
     parser.add_argument("--gpu", type=int, default=0, help="GPU device ID")
     args = parser.parse_args()
 
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
 
     print(f"🚀 Starting server on {args.host}:{args.port} (GPU {args.gpu})")

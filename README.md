@@ -18,7 +18,7 @@ A finetuned Text-to-Speech model for Argentinian Spanish, packaged as a FastAPI 
 ## Recent Changes (Supertonic parity + ASR)
 
 - **Supertonic-style sanitization path**: TTS requests now use lightweight text sanitization before prompt construction.
-- **Supertonic chunking parity**: long-form chunking now follows paragraph + sentence chunk logic aligned with Supertonic behavior.
+- **Smart long-form chunking**: long-form chunking now prefers paragraph, sentence, and clause boundaries, while keeping chunks below the empirically observed drag threshold for `checkpoint-16480` (roughly low-30-word chunks, with a safety target around 30 words).
 - **Supertonic streaming parity**: audio is generated once, then streamed to clients in fixed-size byte chunks.
 - **Long-form defaults updated**:
   - `max_chunk_duration`: `20.0` seconds
@@ -133,33 +133,6 @@ curl -X POST http://localhost:8002/v1/audio/speech \
   -d '{"input": "Generación continua de audio.", "stream_format": "sse"}'
 ```
 
-### 2. Start the Server
-
-```bash
-# Activate environment
-conda activate kanitts-arg
-
-# Start server (foreground)
-python server.py
-
-# Or use the run script (background with nohup)
-chmod +x run.sh
-./run.sh
-```
-
-### 3. Test the API
-
-```bash
-# Health check
-curl http://localhost:8002/health
-
-# Generate speech
-curl -X POST http://localhost:8002/v1/audio/speech \
-  -H "Content-Type: application/json" \
-  -d '{"input": "Hola, ¿cómo estás? Soy un modelo de síntesis de voz argentino."}' \
-  --output test.wav
-```
-
 ## API Endpoints
 
 ### Health Check
@@ -234,7 +207,7 @@ Content-Type: application/json
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `KANI_BASE_MODEL` | `nineninesix/kani-tts-400m-es` | Base model from HuggingFace |
-| `KANI_CHECKPOINT` | `checkpoints/checkpoint-7500` | LoRA checkpoint path |
+| `KANI_CHECKPOINT` | `checkpoints/checkpoint-16480` | LoRA checkpoint path |
 | `KANI_SPEAKER` | `ar4766` | Default speaker ID |
 | `IFW_MODEL_NAME` | `distil-whisper/distil-large-v2` | Default ASR model for `/v1/audio/transcriptions` |
 | `IFW_BATCH_SIZE` | `24` | ASR batch size |
